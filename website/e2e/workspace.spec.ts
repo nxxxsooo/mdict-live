@@ -1,8 +1,16 @@
-import { expect, test, type Page, type Route } from '@playwright/test'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import type { HTTPRequest, Page } from 'puppeteer-core'
+import { expect } from 'vitest'
+import { browserTest, click, clickInFrame, expectCss, poll, role, sourceFrame, visible } from './chrome'
 
 const TOKEN = 'private-test-token-0123456789abcdef'
 const ASSET_CAPABILITY = 'a'.repeat(48)
+
+declare global {
+  interface Window {
+    __playedUrls: string[]
+  }
+}
 
 interface LookupEntryFixture {
   sourceId: string
@@ -108,43 +116,45 @@ const rightEntries = [
   }),
 ]
 
-async function fulfillJson(route: Route, body: unknown, status = 200) {
-  await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+function fulfillJson(request: HTTPRequest, body: unknown, status = 200) {
+  return request.respond({ status, contentType: 'application/json', body: JSON.stringify(body) })
 }
 
-async function installApi(page: Page, defaultEntries = rightEntries) {
-  await page.addInitScript((token) => {
+async function installApi(page: Page, base: URL, defaultEntries = rightEntries) {
+  await page.evaluateOnNewDocument((token) => {
     if (window.top !== window) return
     sessionStorage.setItem('mdictLiveV2Token', token)
     Object.defineProperty(window, '__playedUrls', { value: [], writable: true })
     class TestAudio {
       constructor(url: string) {
-        ;(window as Window & { __playedUrls: string[] }).__playedUrls.push(url)
+        window.__playedUrls.push(url)
       }
       play() { return Promise.resolve() }
     }
     Object.defineProperty(window, 'Audio', { value: TestAudio, configurable: true })
   }, TOKEN)
 
-  await page.route(/^http:\/\/127\.0\.0\.1:4180\/assets\/v2\//, (route) =>
-    route.fulfill({ status: 200, contentType: 'audio/mpeg', body: '' }),
-  )
-  await page.route(/^http:\/\/127\.0\.0\.1:4180\/api\//, async (route) => {
-    const request = route.request()
+  await page.setRequestInterception(true)
+  page.on('request', async (request) => {
     const url = new URL(request.url())
+    if (url.origin !== base.origin) return request.continue()
     const path = url.pathname
+    if (path.startsWith('/assets/v2/')) {
+      return request.respond({ status: 200, contentType: 'audio/mpeg', body: '' })
+    }
+    if (!path.startsWith('/api/')) return request.continue()
 
     if (path === '/api/v2/sources') {
-      return fulfillJson(route, envelope('req_sources', { sources }))
+      return fulfillJson(request, envelope('req_sources', { sources }))
     }
     if (path === '/api/v2/suggestions') {
-      return fulfillJson(route, envelope('req_suggestions', {
+      return fulfillJson(request, envelope('req_suggestions', {
         suggestions: [{ headword: 'right' }, { headword: 'rigid' }],
       }))
     }
     if (path === '/api/v2/metadata') {
       const query = url.searchParams.get('q') ?? ''
-      return fulfillJson(route, envelope('req_metadata', {
+      return fulfillJson(request, envelope('req_metadata', {
         available: query !== 'absent',
         query,
         records: query === 'absent' ? [] : [{
@@ -157,10 +167,10 @@ async function installApi(page: Page, defaultEntries = rightEntries) {
       }))
     }
     if (path === '/api/v2/lookup') {
-      const payload = request.postDataJSON() as { query: string }
+      const payload = JSON.parse((await request.fetchPostData()) ?? '{}') as { query: string }
       const query = payload.query.trim()
       if (query === 'failure') {
-        return fulfillJson(route, {
+        return fulfillJson(request, {
           api_version: '2.0',
           request_id: 'req_failure',
           error: { code: 'lookup_unavailable', message: 'No selected source completed.' },
@@ -178,7 +188,7 @@ async function installApi(page: Page, defaultEntries = rightEntries) {
             })]
           : defaultEntries
       const partial = query === 'partial'
-      return fulfillJson(route, envelope(`req_lookup_${query}`, {
+      return fulfillJson(request, envelope(`req_lookup_${query}`, {
         query,
         normalized_query: query,
         entries: partial ? entries.slice(0, 1) : entries,
@@ -195,69 +205,82 @@ async function installApi(page: Page, defaultEntries = rightEntries) {
         },
       }))
     }
-    if (path === '/api/history') return fulfillJson(route, [])
-    if (path === '/api/wordbooks/entries') return fulfillJson(route, [])
-    if (path === '/api/wordbooks') return fulfillJson(route, [])
-    return fulfillJson(route, { ok: true })
+    if (['/api/history', '/api/wordbooks/entries', '/api/wordbooks'].includes(path)) {
+      return fulfillJson(request, [])
+    }
+    return fulfillJson(request, { ok: true })
   })
 }
 
 async function search(page: Page, query: string) {
-  const input = page.getByRole('combobox')
-  await input.fill(query)
-  await input.press('Enter')
+  await page.locator(role('combobox')).fill(query)
+  await page.keyboard.press('Enter')
 }
 
-test('desktop workspace isolates source CSS and accepts only typed native actions', async ({ page }) => {
+const quickSense = '[aria-label="Quick sense"]'
+const navigation = '[aria-label="Dictionary workspace navigation"]'
+const rightFrame = 'iframe[title="OALD 10: right"]'
+const heading = (level: number, name: string) => `h${level}::-p-text(${JSON.stringify(name)})`
+const text = (name: string) => `::-p-text(${JSON.stringify(name)})`
+const button = (name: string) => role('button', name)
+
+function hasFocus(page: Page, selector: string) {
+  return poll(() => page.$eval(selector, (element) => element === document.activeElement)).toBe(true)
+}
+
+browserTest('desktop workspace isolates source CSS and accepts only typed native actions', async (page, url) => {
   const consoleErrors: string[] = []
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
   })
-  page.on('pageerror', (error) => consoleErrors.push(error.message))
-  await installApi(page)
-  await page.goto('./')
+  page.on('pageerror', (error) => consoleErrors.push(String(error)))
+  await installApi(page, url)
+  await page.goto(url.href)
   await search(page, 'right')
 
-  await expect(page.getByRole('heading', { name: 'right', level: 1 })).toBeVisible()
-  await expect(page.getByLabel('Quick sense')).toContainText('A quick sense')
-  await expect(page.getByLabel('Quick sense')).toContainText('True or correct as a fact.')
-  await expect(page.getByRole('heading', { name: 'OALD 10', level: 2 })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Lexicon Grid', level: 2 })).toBeVisible()
+  await visible(page, heading(1, 'right'))
+  await poll(() => page.$eval(quickSense, (element) => element.textContent)).toContain('A quick sense')
+  await poll(() => page.$eval(quickSense, (element) => element.textContent)).toContain('True or correct as a fact.')
+  await visible(page, heading(2, 'OALD 10'))
+  await visible(page, heading(2, 'Lexicon Grid'))
 
-  const oaldFrame = page.frameLocator('iframe[title="OALD 10: right"]')
-  const gridFrame = page.frameLocator('iframe[title="Lexicon Grid: right"]')
-  await expect(oaldFrame.locator('body')).toHaveCSS('color', 'rgb(127, 29, 29)')
-  await expect(gridFrame.locator('body')).toHaveCSS('color', 'rgb(29, 78, 216)')
-  await expect(oaldFrame.locator('.entry')).toHaveCSS('display', 'block')
-  await expect(gridFrame.locator('.entry')).toHaveCSS('display', 'grid')
+  const oaldFrame = await sourceFrame(page, 'OALD 10: right')
+  const gridFrame = await sourceFrame(page, 'Lexicon Grid: right')
+  await expectCss(oaldFrame, 'body', 'color', 'rgb(127, 29, 29)')
+  await expectCss(gridFrame, 'body', 'color', 'rgb(29, 78, 216)')
+  await expectCss(oaldFrame, '.entry', 'display', 'block')
+  await expectCss(gridFrame, '.entry', 'display', 'grid')
 
-  const firstFrame = page.locator('iframe[title="OALD 10: right"]')
-  const heightBefore = Number.parseInt(await firstFrame.evaluate((node) => (node as HTMLIFrameElement).style.height), 10)
-  await oaldFrame.locator('body').evaluate((body) => {
+  const frameHeight = () => page.$eval(rightFrame, (node) => Number.parseInt((node as HTMLIFrameElement).style.height, 10))
+  const heightBefore = await frameHeight()
+  await oaldFrame.$eval('body', (body) => {
     const delayed = document.createElement('div')
     delayed.style.height = '720px'
     delayed.textContent = 'Delayed content'
     body.append(delayed)
   })
-  await expect.poll(async () => Number.parseInt(await firstFrame.evaluate((node) => (node as HTMLIFrameElement).style.height), 10)).toBeGreaterThan(heightBefore)
+  await poll(frameHeight).toBeGreaterThan(heightBefore)
 
-  await oaldFrame.getByRole('link', { name: 'Play pronunciation' }).click()
-  await expect.poll(() => page.evaluate(() => (window as Window & { __playedUrls: string[] }).__playedUrls)).toContain(`/assets/v2/${ASSET_CAPABILITY}`)
+  await clickInFrame(oaldFrame, role('link', 'Play pronunciation'))
+  await poll(() => page.evaluate(() => window.__playedUrls)).toContain(`/assets/v2/${ASSET_CAPABILITY}`)
 
-  await page.evaluate(() => window.postMessage({
-    channel: 'mdict-native-v1',
-    capability: 'f'.repeat(32),
-    type: 'entry',
-    payload: { word: 'forged' },
-  }, '*'))
-  await expect(page.getByRole('combobox')).toHaveValue('right')
+  await page.evaluate(async () => {
+    window.postMessage({
+      channel: 'mdict-native-v1',
+      capability: 'f'.repeat(32),
+      type: 'entry',
+      payload: { word: 'forged' },
+    }, '*')
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+  expect(await page.$eval(role('combobox'), (input) => (input as HTMLInputElement).value)).toBe('right')
 
-  await gridFrame.getByRole('link', { name: 'wrong' }).click()
-  await expect(page.getByRole('heading', { name: 'wrong', level: 1 })).toBeVisible()
+  await clickInFrame(gridFrame, role('link', 'wrong'))
+  await visible(page, heading(1, 'wrong'))
 
-  await page.getByRole('button', { name: 'Use dark workspace' }).click()
-  await expect(page.locator('html')).toHaveClass(/dark/)
-  await expect(page.frameLocator('iframe[title="Lexicon Grid: wrong"]').locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await click(page, button('Use dark workspace'))
+  await visible(page, 'html.dark')
+  await expectCss(await sourceFrame(page, 'Lexicon Grid: wrong'), 'body', 'background-color', 'rgb(255, 255, 255)')
   expect(await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('body *'))
     .filter((element) => {
       const rect = element.getBoundingClientRect()
@@ -272,48 +295,50 @@ test('desktop workspace isolates source CSS and accepts only typed native action
   expect(consoleErrors).toEqual([])
 })
 
-test('lookup states distinguish partial evidence, no match, and total failure', async ({ page }) => {
-  await installApi(page)
-  await page.goto('./')
+browserTest('lookup states distinguish partial evidence, no match, and total failure', async (page, url) => {
+  await installApi(page, url)
+  await page.goto(url.href)
 
   await search(page, 'partial')
-  await expect(page.getByText('Partial evidence')).toBeVisible()
-  await expect(page.getByText(/Lexicon Grid: timeout/)).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'OALD 10', level: 2 })).toBeVisible()
+  await visible(page, text('Partial evidence'))
+  await visible(page, text('Lexicon Grid: timeout'))
+  await visible(page, heading(2, 'OALD 10'))
 
   await search(page, 'absent')
-  await expect(page.getByText('No dictionary match')).toBeVisible()
-  await expect(page.getByText(/returned no entry/)).toBeVisible()
+  await visible(page, text('No dictionary match'))
+  await visible(page, text('returned no entry'))
 
   await search(page, 'failure')
-  await expect(page.getByText('Lookup unavailable')).toBeVisible()
-  await expect(page.getByText('No selected source completed.')).toBeVisible()
+  await visible(page, text('Lookup unavailable'))
+  await visible(page, text('No selected source completed.'))
 })
 
-test('phone navigation is off-canvas, inert when hidden, and returns focus', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 })
-  await installApi(page)
-  await page.goto('./')
+browserTest('phone navigation is off-canvas, inert when hidden, and returns focus', async (page, url) => {
+  await page.setViewport({ width: 390, height: 844 })
+  await installApi(page, url)
+  await page.goto(url.href)
   await search(page, 'right')
 
-  const navigation = page.getByLabel('Dictionary workspace navigation')
-  await expect(navigation).toHaveAttribute('inert', '')
-  const menuButton = page.getByRole('button', { name: 'Open source navigation' })
-  await menuButton.click()
-  await expect(navigation).not.toHaveAttribute('inert', '')
-  await expect(page.getByRole('button', { name: /OALD 10 Result available/ })).toBeVisible()
-  await page.getByRole('button', { name: 'Close navigation' }).click()
-  await expect(menuButton).toBeFocused()
-  await expect(navigation).toHaveAttribute('inert', '')
+  const inert = () => page.$eval(navigation, (node) => node.getAttribute('inert'))
+  await poll(inert).toBe('')
+  const menuButton = button('Open source navigation')
+  await page.locator(menuButton).click()
+  await poll(inert).toBe(null)
+  await visible(page, '.source-item[title="Go to OALD 10"] .source-copy::-p-text("Result available")')
+  await page.locator(button('Close navigation')).click()
+  await hasFocus(page, menuButton)
+  await poll(inert).toBe('')
 
-  const contextButton = page.getByRole('button', { name: 'Open context' })
-  await contextButton.click()
-  await expect(page.getByRole('dialog', { name: 'Context and agent guidance' })).toBeVisible()
-  await page.getByRole('button', { name: 'Close context panel' }).click()
-  await expect(contextButton).toBeFocused()
+  const contextButton = button('Open context')
+  await page.locator(contextButton).click()
+  await visible(page, role('dialog', 'Context and agent guidance'))
+  await page.locator(button('Close context panel')).click()
+  await hasFocus(page, contextButton)
 
-  await page.keyboard.press('Control+K')
-  await expect(page.getByRole('combobox')).toBeFocused()
+  await page.keyboard.down('Control')
+  await page.keyboard.press('KeyK')
+  await page.keyboard.up('Control')
+  await hasFocus(page, role('combobox'))
   expect(await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('body *'))
     .filter((element) => {
       const rect = element.getBoundingClientRect()
@@ -330,39 +355,54 @@ test('phone navigation is off-canvas, inert when hidden, and returns focus', asy
     scrollWidth: document.documentElement.scrollWidth,
     clientWidth: document.documentElement.clientWidth,
   }))).toEqual({ scrollX: 0, scrollWidth: 390, clientWidth: 390 })
-  const frameWidth = await page.locator('iframe[title="OALD 10: right"]').evaluate((node) => node.getBoundingClientRect().width)
+  const frameWidth = await page.$eval(rightFrame, (node) => node.getBoundingClientRect().width)
   expect(frameWidth).toBeLessThanOrEqual(390)
 })
 
-const realEntryPath = process.env.MDICT_REAL_ENTRY_HTML
-test('manual real-corpus fixture preserves native complexity and the safe boundary', async ({ page }) => {
-  test.skip(!realEntryPath || !existsSync(realEntryPath), 'Set MDICT_REAL_ENTRY_HTML to an extracted sanitized entry.')
-  const realHtml = readFileSync(realEntryPath!, 'utf8')
-    .replace(/<meta\s+http-equiv="Content-Security-Policy"[^>]*>/i, '')
-    .replace(/<script\s+nonce="mdict-fixture-bridge">[\s\S]*?<\/script>/i, '')
-    .replace(/data-entry-word="([^"]*)"/g, 'data-mdict-action="entry" data-mdict-entry="$1"')
-    .replace(/data-sound-url="[^"]*"/g, `data-mdict-action="sound" data-mdict-resource="/assets/v2/${ASSET_CAPABILITY}"`)
-  const realEntry = entry({
+function complexEntryHtml() {
+  const realEntryPath = process.env.MDICT_REAL_ENTRY_HTML
+  if (realEntryPath) {
+    return readFileSync(realEntryPath, 'utf8')
+      .replace(/<meta\s+http-equiv="Content-Security-Policy"[^>]*>/i, '')
+      .replace(/<script\s+nonce="mdict-fixture-bridge">[\s\S]*?<\/script>/i, '')
+      .replace(/data-entry-word="([^"]*)"/g, 'data-mdict-action="entry" data-mdict-entry="$1"')
+      .replace(/data-sound-url="[^"]*"/g, `data-mdict-action="sound" data-mdict-resource="/assets/v2/${ASSET_CAPABILITY}"`)
+  }
+  // Keep the large-entry checks runnable in CI without redistributing a dictionary.
+  const senses = Array.from({ length: 260 }, (_, index) => `
+    <section id="sense-${index}" class="sense-${index % 90}">
+      <b>Section ${index + 1}</b>
+      <p>${'<span>Definition and example.</span>'.repeat(13)}</p>
+      <a href="#" data-mdict-action="entry" data-mdict-entry="wrong">See also</a>
+      <a href="#" data-mdict-action="sound" data-mdict-resource="/assets/v2/${ASSET_CAPABILITY}">Pronunciation</a>
+    </section>`).join('')
+  return `<style>html, body { background-color: white } .headword { color: red }</style>
+    <article><h1 class="headword">right</h1>${senses}
+    <table><tbody><tr><th>Form</th><td>adjective</td></tr></tbody></table></article>`
+}
+
+browserTest('complex corpus fixture preserves native complexity and the safe boundary', async (page, url) => {
+  const complexEntry = entry({
     sourceId: 'src_oald',
     revision: 'rev_oald_real_extract_001',
     entryId: 'entry_right_real',
     text: 'True or correct as a fact.',
-    html: realHtml,
+    html: complexEntryHtml(),
   })
   const consoleErrors: string[] = []
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
   })
-  page.on('pageerror', (error) => consoleErrors.push(error.message))
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await installApi(page, [realEntry])
-  await page.goto('./')
+  page.on('pageerror', (error) => consoleErrors.push(String(error)))
+  await page.setViewport({ width: 1440, height: 1000 })
+  await installApi(page, url, [complexEntry])
+  await page.goto(url.href)
   await search(page, 'right')
 
-  await expect(page.getByLabel('Quick sense')).toContainText('First source sense · OALD 10')
-  const frame = page.frameLocator('iframe[title="OALD 10: right"]')
-  await expect(frame.locator('h1.headword').first()).toHaveCSS('color', 'rgb(255, 0, 0)')
-  const shape = await frame.locator('body').evaluate((body) => ({
+  await poll(() => page.$eval(quickSense, (element) => element.textContent)).toContain('First source sense · OALD 10')
+  const frame = await sourceFrame(page, 'OALD 10: right')
+  await expectCss(frame, 'h1.headword', 'color', 'rgb(255, 0, 0)')
+  const shape = await frame.$eval('body', (body) => ({
     tags: body.querySelectorAll('*').length,
     ids: body.querySelectorAll('[id]').length,
     classes: new Set(Array.from(body.querySelectorAll('[class]')).flatMap((element) => Array.from(element.classList))).size,
@@ -380,19 +420,20 @@ test('manual real-corpus fixture preserves native complexity and the safe bounda
   expect(shape.entryLinks).toBeGreaterThan(150)
   expect(shape.soundLinks).toBeGreaterThan(200)
 
-  await expect(page.getByRole('button', { name: 'Full source view' })).toBeVisible()
-  await page.getByRole('button', { name: 'Full source view' }).click()
-  await expect(page.getByRole('dialog', { name: /OALD 10 full source/ })).toBeVisible()
-  await page.getByRole('button', { name: 'Return to results' }).click()
-  await expect(page.getByRole('button', { name: 'Full source view' })).toBeFocused()
+  const fullSource = button('Full source view')
+  await visible(page, fullSource)
+  await click(page, fullSource)
+  await visible(page, role('dialog', 'OALD 10 full source'))
+  await click(page, button('Return to results'))
+  await hasFocus(page, fullSource)
 
-  await frame.locator('[data-mdict-action="sound"]').first().click()
-  await expect.poll(() => page.evaluate(() => (window as Window & { __playedUrls: string[] }).__playedUrls.length)).toBeGreaterThan(0)
-  await page.getByRole('button', { name: 'Use dark workspace' }).click()
-  await expect(frame.locator('html')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await clickInFrame(frame, '[data-mdict-action="sound"]')
+  await poll(() => page.evaluate(() => window.__playedUrls.length)).toBeGreaterThan(0)
+  await click(page, button('Use dark workspace'))
+  await expectCss(frame, 'html', 'background-color', 'rgb(255, 255, 255)')
 
-  await page.setViewportSize({ width: 390, height: 844 })
-  await expect(page.locator('iframe[title="OALD 10: right"]')).toBeVisible()
+  await page.setViewport({ width: 390, height: 844 })
+  await visible(page, rightFrame)
   expect(await page.evaluate(() => ({
     scrollX: window.scrollX,
     scrollWidth: document.documentElement.scrollWidth,

@@ -1,0 +1,35 @@
+name: Website tests
+
+on:
+  pull_request:
+    paths:
+      - 'website/**'
+      - '.github/workflows/website-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: google-chrome --version
+      - run: npm ci
+      - run: npm test
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failures
+          path: website/test-results/
+          if-no-files-found: ignore
