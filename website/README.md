@@ -1,5 +1,15 @@
 # React + Vite
 
+## Workspace browser tests
+
+With Node.js 22.12+ and Google Chrome installed, run `npm ci` and `npm run test:e2e` from `website/`. The suite starts a local Vite server and runs Chrome headlessly over CDP with a temporary profile. Set `CHROME_BIN` if Chrome is installed somewhere other than the standard macOS or Linux location.
+
+All four cases run with synthetic dictionary data by default. To exercise a local sanitized OALD entry in the complex-corpus case, run:
+
+```sh
+MDICT_REAL_ENTRY_HTML=/path/to/entry.html npm run test:e2e -- -t 'complex corpus fixture'
+```
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

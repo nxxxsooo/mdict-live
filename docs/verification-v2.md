@@ -48,6 +48,8 @@ metadata and all 74 checked tasks, was archived under
 
 ## Automated suites
 
+Current browser runner: `cd website && npm run test:e2e` uses installed Google Chrome over CDP. All four cases run with synthetic fixtures by default; `MDICT_REAL_ENTRY_HTML` substitutes a local sanitized extract for the complex-corpus case. The results below record the original verification.
+
 | Surface | Command | Outcome |
 |---|---|---|
 | Backend unit, contract, migration, compatibility, security | `cd flask-mdict && python -m pytest -q` | 218 passed in 5.04 s |
@@ -56,7 +58,7 @@ metadata and all 74 checked tasks, was archived under
 | Browser lint | `cd website && npm run lint` | passed, no findings |
 | React production build | `cd website && npm run build` | 1,764 modules; JS 271.47 kB, CSS 39.29 kB; passed in 1.05 s |
 | Browser real-runtime matrix | `cd website && npm run test:e2e` | 3 passed, 1 real-corpus conditional skipped in 4.0 s |
-| Real OALD corpus case | `cd website && MDICT_REAL_ENTRY_HTML="$REAL_ENTRY_HTML" npm run test:e2e -- --grep 'manual real-corpus fixture'` | 1 passed in 3.3 s |
+| Real OALD corpus case | `cd website && MDICT_REAL_ENTRY_HTML="$REAL_ENTRY_HTML" npm run test:e2e -- -t 'complex corpus fixture'` (current syntax) | 1 passed in 3.3 s at the original verification |
 | Pi package | `cd pi-package && npm test` | 3 files, 6 tests passed in 678 ms |
 | Pi TypeScript | `cd pi-package && npm run typecheck` | passed |
 | OpenSpec | `openspec validate mdict-live-v2-foundation --strict` | valid |
